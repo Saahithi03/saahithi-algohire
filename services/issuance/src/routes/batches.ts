@@ -4,7 +4,9 @@ import { z } from 'zod';
 import { HttpError, requireRole } from '@skillpass/shared';
 import type { Db } from '../db/client.js';
 import { batches, candidates, courses } from '../db/schema.js';
+import { extractRows, validateRows } from '../domain/candidate-upload.js';
 import { submitBatch } from '../domain/submit-batch.js';
+import { loadEditableBatch, replaceCandidates } from '../domain/upload-candidates.js';
 
 const CreateBatchSchema = z.object({
   courseId: z.string().min(1),
@@ -47,6 +49,23 @@ export const batchesRouter = (db: Db) => {
       .where(eq(candidates.batchId, id))
       .orderBy(asc(candidates.candidateRef));
     res.json({ ...batch, candidates: rows });
+  });
+
+  /**
+   * All-or-nothing upload: parse + validate EVERY row first; any error -> 422 with
+   * all errors and no DB write. Only a fully valid file reaches the transaction.
+   */
+  r.post('/batches/:id/candidates', requireRole('CENTRE'), async (req, res) => {
+    const batch = await loadEditableBatch(db, req.actor!, batchIdParam(req.params.id));
+
+    const extracted = extractRows(req.header('content-type'), req.body);
+    const validated = 'errors' in extracted ? { ok: false as const, errors: extracted.errors } : validateRows(extracted.rows);
+    if (!validated.ok) {
+      res.status(422).json({ error: 'Upload rejected, nothing was saved', errors: validated.errors });
+      return;
+    }
+
+    res.status(201).json(await replaceCandidates(db, batch.id, batch.version, validated.rows));
   });
 
   r.post('/batches/:id/submit', requireRole('CENTRE'), async (req, res) => {

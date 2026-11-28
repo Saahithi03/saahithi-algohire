@@ -12,6 +12,7 @@ export type Deps = { db: Db; redis: Redis; logger: Logger };
 export const createApp = ({ db, redis, logger }: Deps) => {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
+  app.use(express.text({ type: 'text/csv', limit: '5mb' }));
   app.use(correlation(logger));
 
   // Unauthenticated liveness/readiness.

@@ -9,13 +9,17 @@ const SUBMITTABLE = ['DRAFT', 'SENT_BACK'] as const;
 
 /**
  * Centre submits a batch. In ONE transaction:
- *  1. lock the batch to a rule version (the current one on first submission;
- *     a SENT_BACK batch keeps the rule it was first locked to),
- *  2. evaluate every candidate with the pure `evaluate()` and store result + reasons + rule id,
- *  3. move the batch to SUBMITTED with an optimistic-lock check on `version`,
+ *  1. read the batch and check owner + step; resolve the rule (the current one on
+ *     first submission; a SENT_BACK batch keeps the rule it was first locked to),
+ *  2. FIRST WRITE = the batch row, with the optimistic-lock check on `version`.
+ *     0 rows -> someone changed the batch since step 1 -> 409.
+ *  3. only now read the candidates and evaluate them with the pure `evaluate()`,
  *  4. write the audit row.
- * If step 3 matches no row, someone else changed the batch first -> 409 and
- * the whole transaction (including candidate results) rolls back.
+ *
+ * LOCK ORDER RULE: every transaction that changes a batch or its candidates
+ * locks the batch row first (upload does the same). One consistent order means
+ * two such transactions queue on the batch row instead of deadlocking, and the
+ * candidates read in step 3 are guaranteed to be the latest committed list.
  */
 export const submitBatch = async (db: Db, actor: Actor, batchId: string) =>
   db.transaction(async (tx) => {
@@ -31,8 +35,22 @@ export const submitBatch = async (db: Db, actor: Actor, batchId: string) =>
       : await findCurrentRule(tx, batch.courseId);
     if (!rule) throw new HttpError(422, 'No qualification rule is in effect for this course');
 
+    const [updated] = await tx
+      .update(batches)
+      .set({
+        status: 'SUBMITTED',
+        version: sql`${batches.version} + 1`,
+        ruleVersionId: rule.id,
+        submittedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(batches.id, batch.id), eq(batches.version, batch.version)))
+      .returning();
+    if (!updated) throw new HttpError(409, 'Batch was changed by someone else, reload and retry');
+
+    // We hold the batch row lock: no upload can be mid-flight on this batch.
     const rows = await tx.select().from(candidates).where(eq(candidates.batchId, batch.id));
-    if (rows.length === 0) throw new HttpError(422, 'Batch has no candidates');
+    if (rows.length === 0) throw new HttpError(422, 'Batch has no candidates'); // rolls back step 2
 
     const results = rows.map((c) => ({ id: c.id, ...evaluate(c, rule) }));
 
@@ -46,19 +64,6 @@ export const submitBatch = async (db: Db, actor: Actor, batchId: string) =>
         FROM jsonb_to_recordset(${JSON.stringify(results)}::jsonb)
              AS r(id uuid, qualified boolean, reasons jsonb)
        WHERE c.id = r.id AND c.batch_id = ${batch.id}`);
-
-    const [updated] = await tx
-      .update(batches)
-      .set({
-        status: 'SUBMITTED',
-        version: sql`${batches.version} + 1`,
-        ruleVersionId: rule.id,
-        submittedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(batches.id, batch.id), eq(batches.version, batch.version)))
-      .returning();
-    if (!updated) throw new HttpError(409, 'Batch was changed by someone else, reload and retry');
 
     await tx.insert(batchTransitions).values({
       batchId: batch.id,
