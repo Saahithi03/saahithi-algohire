@@ -2,6 +2,7 @@ import { and, count, eq, sql } from 'drizzle-orm';
 import { type Actor, HttpError, isUniqueViolation } from '@skillpass/shared';
 import type { Db } from '../db/client.js';
 import { approvals, batchTransitions, batches, trainingCentres } from '../db/schema.js';
+import { issueCertificates } from './issue-certificates.js';
 import { type Action, authorize, nextStatus, REASON_REQUIRED } from './state-machine.js';
 
 export type OfficerAction = Exclude<Action, 'SUBMIT'>;
@@ -87,11 +88,12 @@ export const decideBatch = async (db: Db, actor: Actor, batchId: string, action:
       batchVersion: updated.version,
     });
 
-    // Feature 4 hooks in here: on STATE_APPROVE, issue certificates + outbox events in this same transaction.
+    // Final approval: certificates + their outbox events commit atomically with APPROVED.
+    const issuance = to === 'APPROVED' ? await issueCertificates(tx, updated) : undefined;
 
     const [{ n }] = await tx
       .select({ n: count() })
       .from(approvals)
       .where(and(eq(approvals.batchId, batch.id), eq(approvals.reviewRound, batch.reviewRound), eq(approvals.step, 'DISTRICT')));
-    return { batch: updated, districtApprovals: n };
+    return { batch: updated, districtApprovals: n, ...(issuance && { certificates: issuance }) };
   });

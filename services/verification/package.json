@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",
+    "consumer": "tsx src/consumer/main.ts",
     "seed": "tsx src/db/seed-cli.ts",
     "db:generate": "drizzle-kit generate"
   },

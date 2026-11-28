@@ -1,5 +1,8 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigserial,
+  index,
+  uniqueIndex,
   boolean,
   check,
   integer,
@@ -28,6 +31,7 @@ export type BatchStatus = (typeof BATCH_STATUSES)[number];
 export const batchStatusEnum = pgEnum('batch_status', BATCH_STATUSES);
 export const batchActionEnum = pgEnum('batch_action', ['SUBMIT', 'DISTRICT_APPROVE', 'STATE_APPROVE', 'REJECT', 'SEND_BACK']);
 export const approvalStepEnum = pgEnum('approval_step', ['DISTRICT', 'STATE']);
+export const certificateStatusEnum = pgEnum('certificate_status', ['VALID', 'CANCELLED']);
 
 const tz = { withTimezone: true } as const;
 const createdAt = () => timestamp('created_at', tz).notNull().defaultNow();
@@ -147,6 +151,8 @@ export const candidates = pgTable(
     reasons: jsonb('reasons').$type<string[]>(),
     evaluatedRuleVersionId: uuid('evaluated_rule_version_id').references(() => courseRuleVersions.id),
     evaluatedAt: timestamp('evaluated_at', tz),
+    /** Why a qualified candidate got no certificate (e.g. already certified for this course). */
+    issuanceNote: text('issuance_note'),
     createdAt: createdAt(),
   },
   (t) => [
@@ -209,4 +215,66 @@ export const batchTransitions = pgTable(
       sql`${t.action} NOT IN ('REJECT', 'SEND_BACK') OR length(trim(coalesce(${t.reason}, ''))) > 0`,
     ),
   ],
+);
+
+/**
+ * Issued certificates (issuance owns the source of truth).
+ * Invariants enforced by the DATABASE:
+ *  - certificate_number is unique (deterministic number + constraint = a retried
+ *    approval can never mint a second number for the same candidate),
+ *  - one certificate per candidate row (candidate_id unique),
+ *  - partial unique index: at most ONE VALID certificate per (person, course).
+ * `version` is the aggregate version stamped on every event about this certificate.
+ */
+export const certificates = pgTable(
+  'certificates',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    certificateNumber: text('certificate_number').notNull().unique(),
+    batchId: uuid('batch_id')
+      .notNull()
+      .references(() => batches.id),
+    candidateId: uuid('candidate_id')
+      .notNull()
+      .unique()
+      .references(() => candidates.id),
+    candidateRef: text('candidate_ref').notNull(),
+    courseId: text('course_id')
+      .notNull()
+      .references(() => courses.id),
+    status: certificateStatusEnum('status').notNull().default('VALID'),
+    version: integer('version').notNull().default(1),
+    issuedAt: timestamp('issued_at', tz).notNull().defaultNow(),
+    cancelledAt: timestamp('cancelled_at', tz),
+    cancelledBy: text('cancelled_by').references(() => users.id),
+    cancelReason: text('cancel_reason'),
+  },
+  (t) => [
+    uniqueIndex('certificates_one_valid_per_candidate_course')
+      .on(t.candidateRef, t.courseId)
+      .where(sql`${t.status} = 'VALID'`),
+  ],
+);
+
+/**
+ * Transactional outbox. Rows are written in the SAME transaction as the state
+ * change they describe, so "state changed" and "event will be published" are
+ * atomic. The relay publishes unpublished rows in `id` order and stamps
+ * `published_at`. Crash between publish and stamp -> republished -> consumers dedupe.
+ */
+export const outbox = pgTable(
+  'outbox',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    eventId: uuid('event_id').notNull().unique().defaultRandom(),
+    type: text('type').notNull(),
+    aggregateType: text('aggregate_type').notNull(),
+    aggregateId: text('aggregate_id').notNull(),
+    aggregateVersion: integer('aggregate_version').notNull(),
+    payload: jsonb('payload').notNull(),
+    correlationId: text('correlation_id').notNull(),
+    occurredAt: timestamp('occurred_at', tz).notNull().defaultNow(),
+    publishedAt: timestamp('published_at', tz),
+  },
+  (t) => [index('outbox_unpublished_idx').on(t.id).where(sql`${t.publishedAt} IS NULL`)],
 );

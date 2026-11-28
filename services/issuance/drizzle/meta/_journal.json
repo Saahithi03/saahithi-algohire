@@ -29,6 +29,13 @@
       "when": 1795848750929,
       "tag": "0003_approvals_and_actions",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795850050688,
+      "tag": "0004_certificates_outbox",
+      "breakpoints": true
     }
   ]
 }
