@@ -1,0 +1,71 @@
+name: skillpass
+
+x-node-service: &node-service
+  build: .
+  image: skillpass-node:dev
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: skillpass        # superuser: used only by init.sql and by tests for assertions
+      POSTGRES_PASSWORD: skillpass
+      POSTGRES_DB: skillpass
+    ports: ["5432:5432"]
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U skillpass -d skillpass"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    # AOF on: the stream (our event log) survives a Redis restart.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports: ["6379:6379"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  issuance:
+    <<: *node-service
+    command: ["npm", "run", "start", "-w", "@skillpass/issuance"]
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgres://issuance_svc:issuance_pw@postgres:5432/issuance
+      REDIS_URL: redis://redis:6379
+    ports: ["3001:3001"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  verification:
+    <<: *node-service
+    command: ["npm", "run", "start", "-w", "@skillpass/verification"]
+    environment:
+      PORT: 3002
+      DATABASE_URL: postgres://verification_svc:verification_pw@postgres:5432/verification
+      REDIS_URL: redis://redis:6379
+    ports: ["3002:3002"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3002/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
+  redisdata:

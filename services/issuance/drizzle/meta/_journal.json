@@ -1,0 +1,13 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1795845686399,
+      "tag": "0000_true_steel_serpent",
+      "breakpoints": true
+    }
+  ]
+}
