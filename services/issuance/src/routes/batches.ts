@@ -3,7 +3,9 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { HttpError, requireRole } from '@skillpass/shared';
 import type { Db } from '../db/client.js';
-import { approvals, batchTransitions, batches, candidates, courses } from '../db/schema.js';
+import { approvals, BATCH_STATUSES, batchTransitions, batches, candidates, certificates, courses } from '../db/schema.js';
+import { getBatchSummary, listBatches } from '../domain/batch-queries.js';
+import { findRuleById } from '../domain/rules-repo.js';
 import { extractRows, validateRows } from '../domain/candidate-upload.js';
 import { decideBatch } from '../domain/decide-batch.js';
 import { submitBatch } from '../domain/submit-batch.js';
@@ -17,6 +19,12 @@ const CreateBatchSchema = z.object({
 const BatchId = z.string().uuid();
 
 const ReasonSchema = z.object({ reason: z.string().trim().min(1, 'A reason is required') });
+
+const StatusFilter = z
+  .string()
+  .optional()
+  .transform((s) => (s ? s.split(',').map((x) => x.trim()) : undefined))
+  .pipe(z.array(z.enum(BATCH_STATUSES)).optional());
 
 /** Parse :id; a malformed id is simply "not found". */
 const batchIdParam = (raw: unknown) => {
@@ -39,19 +47,28 @@ export const batchesRouter = (db: Db) => {
     res.status(201).json(batch);
   });
 
+  /** Batches the caller may see (by jurisdiction), optionally filtered: ?status=SUBMITTED,DISTRICT_REVIEW */
+  r.get('/batches', async (req, res) => {
+    const statuses = StatusFilter.parse(req.query.status);
+    res.json({ batches: await listBatches(db, req.actor!, statuses) });
+  });
+
   r.get('/batches/:id', async (req, res) => {
     const id = batchIdParam(req.params.id);
-    const [batch] = await db.select().from(batches).where(eq(batches.id, id));
-    const actor = req.actor!;
-    if (!batch || (actor.role === 'CENTRE' && batch.centreId !== actor.centreId)) {
-      throw new HttpError(404, 'Batch not found');
-    }
+    const batch = await getBatchSummary(db, req.actor!, id);
+    if (!batch) throw new HttpError(404, 'Batch not found');
     const rows = await db
-      .select()
+      .select({ candidate: candidates, certificateNumber: certificates.certificateNumber, certificateStatus: certificates.status })
       .from(candidates)
+      .leftJoin(certificates, eq(certificates.candidateId, candidates.id))
       .where(eq(candidates.batchId, id))
       .orderBy(asc(candidates.candidateRef));
-    res.json({ ...batch, candidates: rows });
+    const rule = batch.ruleVersionId ? await findRuleById(db, batch.ruleVersionId) : undefined;
+    res.json({
+      ...batch,
+      rule: rule ?? null,
+      candidates: rows.map((r) => ({ ...r.candidate, certificateNumber: r.certificateNumber, certificateStatus: r.certificateStatus })),
+    });
   });
 
   /**

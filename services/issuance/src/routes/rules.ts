@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { HttpError, isUniqueViolation, requireRole } from '@skillpass/shared';
 import type { Db } from '../db/client.js';
 import { courseRuleVersions, courses } from '../db/schema.js';
+import { findCurrentRule } from '../domain/rules-repo.js';
 
 const NewRuleSchema = z.object({
   minAttendance: z.number().int().min(0).max(100),
@@ -15,6 +16,13 @@ const NewRuleSchema = z.object({
 
 export const rulesRouter = (db: Db) => {
   const r = Router();
+
+  /** Courses with the rule currently in force (what a batch submitted now would lock to). */
+  r.get('/courses', async (_req, res) => {
+    const all = await db.select().from(courses).orderBy(asc(courses.name));
+    const withRules = await Promise.all(all.map(async (c) => ({ ...c, currentRule: (await findCurrentRule(db, c.id)) ?? null })));
+    res.json({ courses: withRules });
+  });
 
   r.get('/courses/:courseId/rules', async (req, res) => {
     const versions = await db

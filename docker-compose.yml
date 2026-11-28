@@ -82,6 +82,18 @@ services:
       # Fault injection for the crash test only; 0 in normal runs.
       FAULT_DELAY_PER_EVENT_MS: ${CONSUMER_FAULT_DELAY_MS:-0}
 
+  # Minimal React UI (demo). nginx serves it and proxies /api/<service>/ to each
+  # service on the same origin, so the APIs need no CORS configuration.
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    image: skillpass-web:dev
+    restart: unless-stopped
+    ports: ["8080:80"]
+    depends_on:
+      verification: { condition: service_healthy }
+
 volumes:
   pgdata:
   redisdata:
