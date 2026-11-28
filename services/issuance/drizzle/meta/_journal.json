@@ -8,6 +8,20 @@
       "when": 1795845686399,
       "tag": "0000_true_steel_serpent",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795847090601,
+      "tag": "0001_rules_batches_candidates",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795847095379,
+      "tag": "0002_rule_versions_append_only",
+      "breakpoints": true
     }
   ]
 }

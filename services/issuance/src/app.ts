@@ -4,6 +4,8 @@ import { sql } from 'drizzle-orm';
 import { authStub, correlation, errorHandler, type Logger } from '@skillpass/shared';
 import { verifyActor } from './auth.js';
 import type { Db } from './db/client.js';
+import { batchesRouter } from './routes/batches.js';
+import { rulesRouter } from './routes/rules.js';
 
 export type Deps = { db: Db; redis: Redis; logger: Logger };
 
@@ -32,6 +34,8 @@ export const createApp = ({ db, redis, logger }: Deps) => {
   authed.get('/me', (req, res) => {
     res.json({ actor: req.actor });
   });
+  authed.use(rulesRouter(db));
+  authed.use(batchesRouter(db));
   app.use(authed);
 
   app.use(errorHandler(logger));

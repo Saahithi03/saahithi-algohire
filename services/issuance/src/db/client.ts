@@ -11,6 +11,7 @@ export const createDb = (url: string) => {
 };
 
 export type Db = ReturnType<typeof createDb>['db'];
+export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 
 export const runMigrations = (db: Db) =>
   migrate(db, { migrationsFolder: path.resolve(import.meta.dirname, '../../drizzle') });

@@ -1,10 +1,34 @@
 import { sql } from 'drizzle-orm';
-import { check, pgEnum, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import {
+  boolean,
+  check,
+  integer,
+  jsonb,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+  unique,
+  uuid,
+} from 'drizzle-orm/pg-core';
 import { ROLES } from '@skillpass/shared';
 
 export const roleEnum = pgEnum('role', ROLES);
 
-const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull().defaultNow();
+export const BATCH_STATUSES = [
+  'DRAFT',
+  'SUBMITTED',
+  'DISTRICT_REVIEW',
+  'STATE_REVIEW',
+  'APPROVED',
+  'REJECTED',
+  'SENT_BACK',
+] as const;
+export type BatchStatus = (typeof BATCH_STATUSES)[number];
+export const batchStatusEnum = pgEnum('batch_status', BATCH_STATUSES);
+
+const tz = { withTimezone: true } as const;
+const createdAt = () => timestamp('created_at', tz).notNull().defaultNow();
 
 export const courses = pgTable('courses', {
   id: text('id').primaryKey(),
@@ -32,3 +56,116 @@ export const users = pgTable(
   },
   (t) => [check('centre_user_has_centre', sql`${t.role} <> 'CENTRE' OR ${t.centreId} IS NOT NULL`)],
 );
+
+/**
+ * Qualification rules as data. APPEND-ONLY: a change inserts version N+1;
+ * a trigger (migration 0002) rejects UPDATE/DELETE so history can't be rewritten.
+ * UNIQUE(course_id, version) makes two concurrent "next version" inserts collide
+ * instead of silently producing duplicates.
+ */
+export const courseRuleVersions = pgTable(
+  'course_rule_versions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    courseId: text('course_id')
+      .notNull()
+      .references(() => courses.id),
+    version: integer('version').notNull(),
+    minAttendance: integer('min_attendance').notNull(),
+    minMarks: integer('min_marks').notNull(),
+    practicalRequired: boolean('practical_required').notNull(),
+    effectiveFrom: timestamp('effective_from', tz).notNull().defaultNow(),
+    createdBy: text('created_by')
+      .notNull()
+      .references(() => users.id),
+    reason: text('reason').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique('course_rule_versions_course_version_uq').on(t.courseId, t.version),
+    check('rule_version_positive', sql`${t.version} >= 1`),
+    check('rule_attendance_range', sql`${t.minAttendance} BETWEEN 0 AND 100`),
+    check('rule_marks_range', sql`${t.minMarks} BETWEEN 0 AND 100`),
+  ],
+);
+
+/**
+ * A batch of candidates from one centre for one course.
+ * `version` is the optimistic-lock counter: every state change is
+ * `UPDATE ... WHERE id = $1 AND version = $2` and bumps it.
+ * `rule_version_id` is locked at first submission — any non-DRAFT batch must have one.
+ */
+export const batches = pgTable(
+  'batches',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    centreId: text('centre_id')
+      .notNull()
+      .references(() => trainingCentres.id),
+    courseId: text('course_id')
+      .notNull()
+      .references(() => courses.id),
+    name: text('name').notNull(),
+    status: batchStatusEnum('status').notNull().default('DRAFT'),
+    version: integer('version').notNull().default(0),
+    ruleVersionId: uuid('rule_version_id').references(() => courseRuleVersions.id),
+    createdBy: text('created_by')
+      .notNull()
+      .references(() => users.id),
+    submittedAt: timestamp('submitted_at', tz),
+    createdAt: createdAt(),
+    updatedAt: timestamp('updated_at', tz).notNull().defaultNow(),
+  },
+  (t) => [
+    check('submitted_batch_has_rule', sql`${t.status} = 'DRAFT' OR ${t.ruleVersionId} IS NOT NULL`),
+  ],
+);
+
+/**
+ * Candidates in a batch. `candidate_ref` is the person's stable programme ID
+ * (same person across batches). Evaluation results are stored alongside the
+ * rule version that produced them, so every decision can be explained later.
+ */
+export const candidates = pgTable(
+  'candidates',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    batchId: uuid('batch_id')
+      .notNull()
+      .references(() => batches.id),
+    candidateRef: text('candidate_ref').notNull(),
+    fullName: text('full_name').notNull(),
+    phone: text('phone').notNull(),
+    attendancePct: integer('attendance_pct').notNull(),
+    marks: integer('marks').notNull(),
+    practicalPassed: boolean('practical_passed').notNull(),
+    qualified: boolean('qualified'),
+    reasons: jsonb('reasons').$type<string[]>(),
+    evaluatedRuleVersionId: uuid('evaluated_rule_version_id').references(() => courseRuleVersions.id),
+    evaluatedAt: timestamp('evaluated_at', tz),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique('candidates_batch_ref_uq').on(t.batchId, t.candidateRef),
+    check('candidate_attendance_range', sql`${t.attendancePct} BETWEEN 0 AND 100`),
+    check('candidate_marks_range', sql`${t.marks} BETWEEN 0 AND 100`),
+  ],
+);
+
+/** Audit trail: one row per batch state change — who, which role, when, why, under which rule. */
+export const batchTransitions = pgTable('batch_transitions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  batchId: uuid('batch_id')
+    .notNull()
+    .references(() => batches.id),
+  fromStatus: batchStatusEnum('from_status').notNull(),
+  toStatus: batchStatusEnum('to_status').notNull(),
+  actorId: text('actor_id')
+    .notNull()
+    .references(() => users.id),
+  actorRole: roleEnum('actor_role').notNull(),
+  reason: text('reason'),
+  ruleVersionId: uuid('rule_version_id').references(() => courseRuleVersions.id),
+  batchVersion: integer('batch_version').notNull(),
+  at: timestamp('at', tz).notNull().defaultNow(),
+});
