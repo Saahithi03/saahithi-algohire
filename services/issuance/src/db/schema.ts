@@ -26,6 +26,8 @@ export const BATCH_STATUSES = [
 ] as const;
 export type BatchStatus = (typeof BATCH_STATUSES)[number];
 export const batchStatusEnum = pgEnum('batch_status', BATCH_STATUSES);
+export const batchActionEnum = pgEnum('batch_action', ['SUBMIT', 'DISTRICT_APPROVE', 'STATE_APPROVE', 'REJECT', 'SEND_BACK']);
+export const approvalStepEnum = pgEnum('approval_step', ['DISTRICT', 'STATE']);
 
 const tz = { withTimezone: true } as const;
 const createdAt = () => timestamp('created_at', tz).notNull().defaultNow();
@@ -108,6 +110,8 @@ export const batches = pgTable(
     name: text('name').notNull(),
     status: batchStatusEnum('status').notNull().default('DRAFT'),
     version: integer('version').notNull().default(0),
+    /** Incremented on every submit; approvals only count within the current round. */
+    reviewRound: integer('review_round').notNull().default(0),
     ruleVersionId: uuid('rule_version_id').references(() => courseRuleVersions.id),
     createdBy: text('created_by')
       .notNull()
@@ -152,12 +156,42 @@ export const candidates = pgTable(
   ],
 );
 
-/** Audit trail: one row per batch state change — who, which role, when, why, under which rule. */
-export const batchTransitions = pgTable('batch_transitions', {
+/**
+ * One row per officer approval. UNIQUE(batch_id, review_round, officer_id): the
+ * database itself refuses a second approval by the same officer in the same round,
+ * so the district quorum always means N *distinct* officers.
+ * (Per round rather than per batch, so a sent-back batch gets a fresh review.)
+ */
+export const approvals = pgTable(
+  'approvals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    batchId: uuid('batch_id')
+      .notNull()
+      .references(() => batches.id),
+    reviewRound: integer('review_round').notNull(),
+    step: approvalStepEnum('step').notNull(),
+    officerId: text('officer_id')
+      .notNull()
+      .references(() => users.id),
+    officerRole: roleEnum('officer_role').notNull(),
+    ruleVersionId: uuid('rule_version_id')
+      .notNull()
+      .references(() => courseRuleVersions.id),
+    decidedAt: timestamp('decided_at', tz).notNull().defaultNow(),
+  },
+  (t) => [unique('approvals_batch_round_officer_uq').on(t.batchId, t.reviewRound, t.officerId)],
+);
+
+/** Audit trail: one row per batch action — who, which role, when, why, under which rule. */
+export const batchTransitions = pgTable(
+  'batch_transitions',
+  {
   id: uuid('id').primaryKey().defaultRandom(),
   batchId: uuid('batch_id')
     .notNull()
     .references(() => batches.id),
+  action: batchActionEnum('action').notNull(),
   fromStatus: batchStatusEnum('from_status').notNull(),
   toStatus: batchStatusEnum('to_status').notNull(),
   actorId: text('actor_id')
@@ -168,4 +202,11 @@ export const batchTransitions = pgTable('batch_transitions', {
   ruleVersionId: uuid('rule_version_id').references(() => courseRuleVersions.id),
   batchVersion: integer('batch_version').notNull(),
   at: timestamp('at', tz).notNull().defaultNow(),
-});
+  },
+  (t) => [
+    check(
+      'transition_reason_required',
+      sql`${t.action} NOT IN ('REJECT', 'SEND_BACK') OR length(trim(coalesce(${t.reason}, ''))) > 0`,
+    ),
+  ],
+);

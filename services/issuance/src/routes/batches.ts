@@ -3,8 +3,9 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { HttpError, requireRole } from '@skillpass/shared';
 import type { Db } from '../db/client.js';
-import { batches, candidates, courses } from '../db/schema.js';
+import { approvals, batchTransitions, batches, candidates, courses } from '../db/schema.js';
 import { extractRows, validateRows } from '../domain/candidate-upload.js';
+import { decideBatch } from '../domain/decide-batch.js';
 import { submitBatch } from '../domain/submit-batch.js';
 import { loadEditableBatch, replaceCandidates } from '../domain/upload-candidates.js';
 
@@ -14,6 +15,8 @@ const CreateBatchSchema = z.object({
 });
 
 const BatchId = z.string().uuid();
+
+const ReasonSchema = z.object({ reason: z.string().trim().min(1, 'A reason is required') });
 
 /** Parse :id; a malformed id is simply "not found". */
 const batchIdParam = (raw: unknown) => {
@@ -70,6 +73,39 @@ export const batchesRouter = (db: Db) => {
 
   r.post('/batches/:id/submit', requireRole('CENTRE'), async (req, res) => {
     res.json(await submitBatch(db, req.actor!, batchIdParam(req.params.id)));
+  });
+
+  /** Approve at whatever step the caller's role owns: district officers -> district step, state -> final. */
+  r.post('/batches/:id/approve', requireRole('DISTRICT_OFFICER', 'STATE_OFFICER'), async (req, res) => {
+    const action = req.actor!.role === 'STATE_OFFICER' ? 'STATE_APPROVE' : 'DISTRICT_APPROVE';
+    res.json(await decideBatch(db, req.actor!, batchIdParam(req.params.id), action));
+  });
+
+  r.post('/batches/:id/reject', requireRole('DISTRICT_OFFICER', 'STATE_OFFICER'), async (req, res) => {
+    const { reason } = ReasonSchema.parse(req.body ?? {});
+    res.json(await decideBatch(db, req.actor!, batchIdParam(req.params.id), 'REJECT', reason));
+  });
+
+  r.post('/batches/:id/send-back', requireRole('DISTRICT_OFFICER', 'STATE_OFFICER'), async (req, res) => {
+    const { reason } = ReasonSchema.parse(req.body ?? {});
+    res.json(await decideBatch(db, req.actor!, batchIdParam(req.params.id), 'SEND_BACK', reason));
+  });
+
+  /** Full decision trail: every action with actor, role, time, reason and rule version. */
+  r.get('/batches/:id/history', async (req, res) => {
+    const id = batchIdParam(req.params.id);
+    const [batch] = await db.select().from(batches).where(eq(batches.id, id));
+    const actor = req.actor!;
+    if (!batch || (actor.role === 'CENTRE' && batch.centreId !== actor.centreId)) {
+      throw new HttpError(404, 'Batch not found');
+    }
+    const transitions = await db
+      .select()
+      .from(batchTransitions)
+      .where(eq(batchTransitions.batchId, id))
+      .orderBy(asc(batchTransitions.at), asc(batchTransitions.batchVersion));
+    const approvalRows = await db.select().from(approvals).where(eq(approvals.batchId, id)).orderBy(asc(approvals.decidedAt));
+    res.json({ batchId: id, status: batch.status, transitions, approvals: approvalRows });
   });
 
   return r;

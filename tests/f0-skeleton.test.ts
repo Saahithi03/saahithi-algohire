@@ -38,7 +38,7 @@ describe('Feature 0 — skeleton', () => {
     it('accepts a seeded user with their real role', async () => {
       const res = await issuance().get('/me').set(as('centre-admin-1', 'CENTRE'));
       expect(res.status).toBe(200);
-      expect(res.body.actor).toEqual({ id: 'centre-admin-1', role: 'CENTRE', centreId: 'CTR-001' });
+      expect(res.body.actor).toEqual({ id: 'centre-admin-1', role: 'CENTRE', centreId: 'CTR-001', district: null });
     });
 
     it('rejects missing headers with 401', async () => {

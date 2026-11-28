@@ -16,6 +16,6 @@ export const verifyActor =
     if (!actor) throw new HttpError(401, 'Not authenticated');
     const [user] = await db.select().from(users).where(eq(users.id, actor.id));
     if (!user || user.role !== actor.role) throw new HttpError(401, 'Unknown user or role mismatch');
-    req.actor = { ...actor, centreId: user.centreId };
+    req.actor = { ...actor, centreId: user.centreId, district: user.district };
     next();
   };

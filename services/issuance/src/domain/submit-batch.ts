@@ -4,8 +4,7 @@ import type { Db } from '../db/client.js';
 import { batchTransitions, batches, candidates } from '../db/schema.js';
 import { evaluate } from './qualification.js';
 import { findCurrentRule, findRuleById } from './rules-repo.js';
-
-const SUBMITTABLE = ['DRAFT', 'SENT_BACK'] as const;
+import { authorize, nextStatus } from './state-machine.js';
 
 /**
  * Centre submits a batch. In ONE transaction:
@@ -26,9 +25,7 @@ export const submitBatch = async (db: Db, actor: Actor, batchId: string) =>
     const [batch] = await tx.select().from(batches).where(eq(batches.id, batchId));
     // Another centre's batch is reported as not found: don't leak its existence.
     if (!batch || batch.centreId !== actor.centreId) throw new HttpError(404, 'Batch not found');
-    if (!(SUBMITTABLE as readonly string[]).includes(batch.status)) {
-      throw new HttpError(403, `A batch in status ${batch.status} cannot be submitted`);
-    }
+    authorize('SUBMIT', batch.status, actor.role);
 
     const rule = batch.ruleVersionId
       ? await findRuleById(tx, batch.ruleVersionId)
@@ -38,8 +35,10 @@ export const submitBatch = async (db: Db, actor: Actor, batchId: string) =>
     const [updated] = await tx
       .update(batches)
       .set({
-        status: 'SUBMITTED',
+        status: nextStatus('SUBMIT'),
         version: sql`${batches.version} + 1`,
+        // Each submission opens a fresh review round: earlier approvals no longer count.
+        reviewRound: sql`${batches.reviewRound} + 1`,
         ruleVersionId: rule.id,
         submittedAt: new Date(),
         updatedAt: new Date(),
@@ -67,8 +66,9 @@ export const submitBatch = async (db: Db, actor: Actor, batchId: string) =>
 
     await tx.insert(batchTransitions).values({
       batchId: batch.id,
+      action: 'SUBMIT',
       fromStatus: batch.status,
-      toStatus: 'SUBMITTED',
+      toStatus: updated.status,
       actorId: actor.id,
       actorRole: actor.role,
       ruleVersionId: rule.id,
